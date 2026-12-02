@@ -41,7 +41,10 @@ def make_button(label, command, color="secondary"):
         "action": {
             "type": "text",
             "label": label,
-            "payload": json.dumps({"command": command})
+            "payload": json.dumps(
+                {"command": command},
+                ensure_ascii=False
+            )
         },
         "color": color
     }
@@ -52,11 +55,17 @@ def make_keyboard(user_id):
 
     if user_id in MANAGER_IDS:
         buttons.extend([
-            [make_button("➕ Создать заказ", "create_order", "positive")],
-            [make_button("📋 Все заказы", "all_orders")],
-            [make_button("📅 График смен", "schedule")],
-            [make_button("💳 Обновить QR-код", "update_qr")],
-            [make_button("📊 Отчёты", "reports")]
+            [
+                make_button("➕ Создать заказ", "create_order", "positive"),
+                make_button("📋 Все заказы", "all_orders")
+            ],
+            [
+                make_button("📅 График смен", "schedule"),
+                make_button("💳 Обновить QR-код", "update_qr")
+            ],
+            [
+                make_button("📊 Отчёты", "reports")
+            ]
         ])
 
     if user_id in COURIER_IDS:
@@ -65,14 +74,22 @@ def make_keyboard(user_id):
                 make_button("🚩 Я на точке", "point", "primary"),
                 make_button("🚗 Еду", "drive", "primary")
             ],
-            [make_button("📦 Мои заказы", "orders")],
-            [make_button("💳 QR-код оплаты", "show_qr")],
-            [make_button("⛽ Пробег и бензин", "mileage")],
-            [make_button("📅 Мой график", "my_schedule")],
-            [make_button("🌐 Общий график", "all_schedule")]
+            [
+                make_button("📦 Мои заказы", "orders"),
+                make_button("💳 QR-код оплаты", "show_qr")
+            ],
+            [
+                make_button("⛽ Пробег и бензин", "mileage"),
+                make_button("📅 Мой график", "my_schedule")
+            ],
+            [
+                make_button("🌐 Общий график", "all_schedule")
+            ]
         ])
 
-    buttons.append([make_button("🆔 Мой ID", "id")])
+    buttons.append([
+        make_button("🆔 Мой ID", "id")
+    ])
 
     return json.dumps({
         "one_time": False,
@@ -240,7 +257,6 @@ def home():
 def callback():
     data = request.get_json(silent=True) or {}
 
-    # Диагностика: скрываем секрет перед записью в лог
     safe_data = dict(data)
     if "secret" in safe_data:
         safe_data["secret"] = "СКРЫТО"
@@ -260,7 +276,6 @@ def callback():
     if event_type == "message_new":
         message = data.get("object", {}).get("message", {})
         handle_message(message)
-
     else:
         print("OTHER EVENT:", event_type)
 
@@ -268,6 +283,7 @@ def callback():
 
 
 init_db()
+
 
 if __name__ == "__main__":
     app.run(
