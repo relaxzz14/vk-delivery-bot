@@ -91,6 +91,9 @@ def get_command(message):
     text = (message.get("text") or "").strip().lower()
 
     commands = {
+        "/id": "id",
+        "мой id": "id",
+        "мой айди": "id",
         "🚩 я на точке": "point",
         "я на точке": "point",
         "🚗 еду": "drive",
@@ -133,7 +136,10 @@ def handle_message(message):
 
     command = get_command(message)
 
-    if command == "point":
+    if command == "id":
+        answer = f"Твой VK ID: {user_id}"
+
+    elif command == "point":
         set_status(user_id, "На точке")
         answer = "🚩 Отметка принята! Ты на точке."
 
@@ -149,9 +155,7 @@ def handle_message(message):
         answer = "✅ Заказ отмечен как завершённый. Ты свободен."
 
     else:
-        answer = (
-            "Не совсем понял команду. Нажми одну из кнопок ниже."
-        )
+        answer = "Не совсем понял команду. Нажми одну из кнопок ниже."
 
     send_message(peer_id, answer)
 
@@ -184,3 +188,4 @@ init_db()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+
