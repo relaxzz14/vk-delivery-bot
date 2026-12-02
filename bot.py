@@ -123,8 +123,11 @@ def get_command(message):
         "мой id": "id",
         "меню": "menu",
         "🚩 я на точке": "point",
+        "я на точке": "point",
         "🚗 еду": "drive",
+        "еду": "drive",
         "📦 мои заказы": "orders",
+        "мои заказы": "orders",
         "➕ создать заказ": "create_order",
         "📋 все заказы": "all_orders",
         "📅 график смен": "schedule",
@@ -154,12 +157,21 @@ def handle_message(message):
     user_id = message.get("from_id")
 
     if not peer_id or not user_id:
+        print("Не удалось определить peer_id или user_id")
         return
 
     command = get_command(message)
 
     is_manager = user_id in MANAGER_IDS
     is_courier = user_id in COURIER_IDS
+
+    print(
+        "Новое сообщение:",
+        "user_id =", user_id,
+        "command =", command,
+        "manager =", is_manager,
+        "courier =", is_courier
+    )
 
     if command == "id":
         answer = f"Твой VK ID: {user_id}"
@@ -168,7 +180,7 @@ def handle_message(message):
         answer = "Выбери нужный раздел в меню."
 
     elif not is_manager and not is_courier:
-        answer = "⛔ У тебя пока нет доступа к боту. Обратись к администратору."
+        answer = "⛔ У тебя пока нет доступа к боту."
 
     elif command == "point" and is_courier:
         set_status(user_id, "На точке")
@@ -194,7 +206,7 @@ def handle_message(message):
         answer = "💳 Загрузку общего QR-кода подключим следующим этапом."
 
     elif command == "reports" and is_manager:
-        answer = "📊 Отчёты по пробегу подключим следующим этапом."
+        answer = "📊 Отчёты подключим следующим этапом."
 
     elif command == "show_qr" and is_courier:
         answer = "💳 Общий QR-код пока не загружен."
@@ -222,14 +234,17 @@ def home():
 @app.route("/callback", methods=["POST"])
 def callback():
     data = request.get_json(silent=True) or {}
-
-    if data.get("secret") != VK_SECRET:
-        return "Invalid secret", 403
-
     event_type = data.get("type")
 
+    # VK confirmation: return confirmation code before secret check
     if event_type == "confirmation":
+        print("VK confirmation request received")
         return VK_CONFIRMATION or "Confirmation code is missing"
+
+    # Check secret for all other events
+    if data.get("secret") != VK_SECRET:
+        print("Invalid callback secret")
+        return "Invalid secret", 403
 
     if event_type == "message_new":
         message = data.get("object", {}).get("message", {})
@@ -241,4 +256,7 @@ def callback():
 init_db()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
+    )
