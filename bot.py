@@ -19,6 +19,7 @@ MANAGER_IDS = {
     int(x.strip()) for x in os.getenv("MANAGER_IDS", "").split(",")
     if x.strip().isdigit()
 }
+
 COURIER_IDS = {
     int(x.strip()) for x in os.getenv("COURIER_IDS", "").split(",")
     if x.strip().isdigit()
@@ -102,7 +103,10 @@ def set_state(uid, peer, state, data=None):
                 peer_id=excluded.peer_id,
                 state=excluded.state,
                 data=excluded.data
-        """, (uid, peer, state, json.dumps(data or {}, ensure_ascii=False)))
+        """, (
+            uid, peer, state,
+            json.dumps(data or {}, ensure_ascii=False)
+        ))
 
 
 def get_state(uid):
@@ -116,6 +120,7 @@ def get_state(uid):
 
     return {
         "state": row["state"],
+        "peer_id": row["peer_id"],
         "data": json.loads(row["data"] or "{}")
     }
 
@@ -141,10 +146,49 @@ def save_setting(name, value):
         """, (name, value))
 
 
+# ================= CHAT ROLES =================
+
+def is_group_peer(peer):
+    return peer > 2000000000
+
+
+def get_manager_peer():
+    value = get_setting("manager_peer")
+    return int(value) if value and value.isdigit() else None
+
+
+def detect_manager_chat(uid, peer):
+    """
+    Первый менеджер, написавший боту в беседе,
+    автоматически регистрирует эту беседу.
+    """
+    if uid not in MANAGER_IDS or not is_group_peer(peer):
+        return
+
+    saved = get_manager_peer()
+
+    if saved is None:
+        save_setting("manager_peer", str(peer))
+        print("MANAGER CHAT REGISTERED:", peer)
+
+
+def is_manager_context(uid, peer):
+    return (
+        uid in MANAGER_IDS
+        and is_group_peer(peer)
+        and get_manager_peer() == peer
+    )
+
+
+def is_courier_context(uid, peer):
+    return uid in COURIER_IDS and peer == uid
+
+
 # ================= BUTTONS =================
 
 def btn(label, command, color="secondary", extra=None):
     payload = {"command": command}
+
     if extra:
         payload.update(extra)
 
@@ -166,41 +210,41 @@ def kb(rows, one_time=False):
     }, ensure_ascii=False)
 
 
-def main_keyboard(uid):
+def main_keyboard(uid, peer):
     rows = []
 
-    if uid in MANAGER_IDS:
-        rows += [
+    if is_manager_context(uid, peer):
+        rows = [
             [
                 btn("➕ Создать заказ", "create_order", "positive"),
                 btn("📋 Все заказы", "all_orders")
             ],
             [
-                btn("💳 Загрузить QR", "upload_qr"),
-                btn("📅 Загрузить график", "upload_schedule")
+                btn("📊 Отчёты", "reports")
             ],
             [
-                btn("📊 Отчёты", "reports")
+                btn("🆔 Мой ID", "id")
             ]
         ]
 
-    if uid in COURIER_IDS:
-        rows += [
+    elif is_courier_context(uid, peer):
+        rows = [
             [
                 btn("📦 Мои заказы", "orders"),
-                btn("🚗 Еду", "drive", "primary")
-            ],
-            [
-                btn("🚩 Я на точке", "point", "primary"),
                 btn("💳 QR оплаты", "show_qr")
             ],
             [
                 btn("📅 Мой график", "my_schedule"),
                 btn("⛽ Пробег", "mileage")
+            ],
+            [
+                btn("🆔 Мой ID", "id")
             ]
         ]
 
-    rows.append([btn("🆔 Мой ID", "id")])
+    else:
+        rows = [[btn("🆔 Мой ID", "id")]]
+
     return kb(rows)
 
 
@@ -217,7 +261,7 @@ def send(peer, message, uid, keyboard=None, attachment=None):
         "peer_id": peer,
         "random_id": random.randint(1, 2147483647),
         "message": message,
-        "keyboard": keyboard or main_keyboard(uid)
+        "keyboard": keyboard or main_keyboard(uid, peer)
     }
 
     if attachment:
@@ -232,56 +276,51 @@ def send(peer, message, uid, keyboard=None, attachment=None):
         result = r.json()
         print("VK SEND RESPONSE:", result)
         return "error" not in result
+
     except Exception as e:
         print("SEND ERROR:", repr(e))
         return False
 
 
 def notify_managers(message):
-    for uid in MANAGER_IDS:
-        send(uid, message, uid)
+    peer = get_manager_peer()
 
+    if peer:
+        send(peer, message, next(iter(MANAGER_IDS), 0))
+    else:
+        print("MANAGER CHAT NOT REGISTERED:", message)
+
+
+# ================= MESSAGE HELPERS =================
 
 def get_payload(message):
     p = message.get("payload")
+
     if isinstance(p, str):
         try:
             p = json.loads(p)
         except Exception:
             return {}
+
     return p if isinstance(p, dict) else {}
 
 
 def get_command(message):
     p = get_payload(message)
+
     if p.get("command"):
         return p["command"]
 
     text = (message.get("text") or "").strip().lower()
+
     aliases = {
         "меню": "menu",
         "тест": "menu",
         "отмена": "cancel_flow",
         "мой id": "id"
     }
+
     return aliases.get(text)
-
-
-def get_photo_attachment(message):
-    for item in message.get("attachments", []):
-        photo = item.get("photo")
-        if photo:
-            return (
-                f"photo{photo['owner_id']}_{photo['id']}"
-                + (
-                    f"_{photo['access_key']}"
-                    if photo.get("access_key") else ""
-                )
-            )
-        doc = item.get("doc")
-        if doc:
-            return f"doc{doc['owner_id']}_{doc['id']}"
-    return None
 
 
 # ================= ORDERS =================
@@ -298,6 +337,7 @@ def create_order(number, courier, manager, peer):
             number, courier, manager, peer,
             datetime.now().strftime("%d.%m.%Y %H:%M")
         ))
+
         return cur.lastrowid
 
 
@@ -311,13 +351,17 @@ def get_order(oid):
 def update_order(oid, **fields):
     allowed = {
         "status", "payment_method", "paid",
-        "cancel_reason", "receipt", "completed_at", "courier_id"
+        "cancel_reason", "receipt", "completed_at",
+        "courier_id"
     }
+
     fields = {k: v for k, v in fields.items() if k in allowed}
+
     if not fields:
         return
 
     sql = ", ".join(f"{k}=?" for k in fields)
+
     with db_connect() as db:
         db.execute(
             f"UPDATE orders SET {sql} WHERE id=?",
@@ -327,6 +371,7 @@ def update_order(oid, **fields):
 
 def order_buttons(order, manager=False):
     oid = order["id"]
+    status = order["status"]
     rows = []
 
     if manager:
@@ -335,42 +380,65 @@ def order_buttons(order, manager=False):
             btn("❌ Отменить", "cancel_order", "negative", {"oid": oid})
         ])
 
-        if order["status"] == "Отменён":
-            rows.append([
-                btn("↩️ Клиент забрал", "client_received",
-                    "positive", {"oid": oid})
-            ])
-
     else:
-        if order["status"] == "Назначен":
+        if status == "Назначен":
             rows.append([
-                btn("🚗 Забрать заказ", "take_order",
+                btn("🚗 Забрал заказ", "take_order",
                     "primary", {"oid": oid})
             ])
-        elif order["status"] == "В пути":
+
+        elif status == "В пути":
             rows.append([
                 btn("🚩 Я на точке", "arrived",
                     "primary", {"oid": oid})
             ])
 
-        if order["status"] in ("На точке", "Отменён"):
+        elif status == "На точке":
             rows.append([
-                btn("✅ Клиент забрал", "client_received",
+                btn("📦 Отдал заказ", "client_received",
                     "positive", {"oid": oid})
             ])
 
+        elif status == "Передан клиенту":
+            rows.append([
+                btn("💵 Оплачено наличными", "pay_cash",
+                    "positive", {"oid": oid}),
+                btn("💳 Оплачено по QR", "pay_qr",
+                    "positive", {"oid": oid})
+            ])
+            rows.append([
+                btn("⚠️ Не оплачено", "not_paid",
+                    "negative", {"oid": oid})
+            ])
+
+        elif status == "Ожидает оплату":
+            rows.append([
+                btn("✅ Оплачено", "confirm_paid",
+                    "positive", {"oid": oid}),
+                btn("⚠️ Не оплачено", "not_paid",
+                    "negative", {"oid": oid})
+            ])
+
     rows.append([btn("🏠 Меню", "menu")])
+
     return kb(rows, True)
 
 
 def show_order(peer, uid, oid):
     order = get_order(oid)
+
     if not order:
         send(peer, "Заказ не найден.", uid)
         return
 
-    manager = uid in MANAGER_IDS
-    if not manager and order["courier_id"] != uid:
+    manager = is_manager_context(uid, peer)
+    courier = is_courier_context(uid, peer)
+
+    if manager:
+        pass
+    elif courier and order["courier_id"] == uid:
+        pass
+    else:
         send(peer, "Нет доступа к заказу.", uid)
         return
 
@@ -379,7 +447,7 @@ def show_order(peer, uid, oid):
         f"ID: {order['id']}\n"
         f"Курьер: {order['courier_id']}\n"
         f"Статус: {order['status']}\n"
-        f"Оплата: {order['payment_method'] or 'Не выбрана'}\n"
+        f"Способ оплаты: {order['payment_method'] or 'Не выбран'}\n"
         f"Оплачено: {'Да' if order['paid'] else 'Нет'}\n"
         f"Создан: {order['created_at']}"
     )
@@ -407,15 +475,18 @@ def list_orders(peer, uid, manager=False):
         return
 
     rows = []
+
     for order in orders:
         rows.append([
             btn(
                 f"№{order['order_number']} · {order['status']}",
-                "open_order", extra={"oid": order["id"]}
+                "open_order",
+                extra={"oid": order["id"]}
             )
         ])
 
     rows.append([btn("🏠 Меню", "menu")])
+
     send(peer, "📋 Выбери заказ:", uid, kb(rows, True))
 
 
@@ -452,6 +523,7 @@ def mileage_end(uid, peer, mid, end):
             return
 
         distance = end - row["start_km"]
+
         db.execute("""
             UPDATE mileage SET end_km=?, status='Закрыта'
             WHERE id=?
@@ -498,6 +570,11 @@ def report():
             "SELECT COUNT(*) n FROM orders WHERE paid=1"
         ).fetchone()["n"]
 
+        unpaid = db.execute("""
+            SELECT COUNT(*) n FROM orders
+            WHERE status='Ожидает оплату' AND paid=0
+        """).fetchone()["n"]
+
         km = db.execute("""
             SELECT COALESCE(SUM(end_km-start_km), 0) km
             FROM mileage WHERE status='Закрыта'
@@ -510,6 +587,7 @@ def report():
         f"Завершено: {done}\n"
         f"Отменено: {cancelled}\n"
         f"Оплачено: {paid}\n"
+        f"Ожидают оплату: {unpaid}\n"
         f"Общий пробег: {km:.1f} км\n"
         f"Начисление: {km * 8:.2f} ₽"
     )
@@ -523,15 +601,24 @@ def handle_message(message):
     text = (message.get("text") or "").strip()
     command = get_command(message)
     payload = get_payload(message)
-    attachment = get_photo_attachment(message)
 
     if not uid or not peer:
         return
 
-    manager = uid in MANAGER_IDS
-    courier = uid in COURIER_IDS
+    # Автоматически запоминаем беседу менеджеров.
+    detect_manager_chat(uid, peer)
 
-    print("USER:", uid, "COMMAND:", command, "TEXT:", text)
+    manager = is_manager_context(uid, peer)
+    courier = is_courier_context(uid, peer)
+
+    print(
+        "USER:", uid,
+        "PEER:", peer,
+        "MANAGER:", manager,
+        "COURIER:", courier,
+        "COMMAND:", command,
+        "TEXT:", text
+    )
 
     if command == "id":
         send(peer, f"Твой VK ID: {uid}", uid)
@@ -539,7 +626,14 @@ def handle_message(message):
 
     if command == "menu":
         clear_state(uid)
-        send(peer, "Главное меню. Выбери раздел.", uid)
+
+        if manager:
+            send(peer, "👨‍💼 Меню менеджера.", uid)
+        elif courier:
+            send(peer, "🚗 Меню курьера.", uid)
+        else:
+            send(peer, "⛔ Для этого чата меню недоступно.", uid)
+
         return
 
     if command == "cancel_flow":
@@ -548,14 +642,19 @@ def handle_message(message):
         return
 
     if not manager and not courier:
-        send(peer, "⛔ У тебя нет доступа к боту.", uid)
+        send(
+            peer,
+            "⛔ Нет доступа. Менеджеры работают в своей беседе, "
+            "курьеры — в личных сообщениях сообщества.",
+            uid
+        )
         return
 
     state = get_state(uid)
 
     # ---------- TEXT INPUT ----------
 
-    if state:
+    if state and state["peer_id"] == peer:
         current = state["state"]
         data = state["data"]
 
@@ -570,24 +669,37 @@ def handle_message(message):
                 return
 
             set_state(uid, peer, "choose_courier", {"number": text})
+
             ids = sorted(COURIER_IDS)
             rows = []
 
             for i in range(0, len(ids), 2):
                 rows.append([
-                    btn(f"Курьер {cid}", "assign_courier",
-                        "primary", {"cid": cid})
+                    btn(
+                        f"Курьер {cid}",
+                        "assign_courier",
+                        "primary",
+                        {"cid": cid}
+                    )
                     for cid in ids[i:i+2]
                 ])
 
-            rows.append([btn("❌ Отмена", "cancel_flow", "negative")])
-            send(peer, f"Заказ №{text}. Выбери курьера:", uid,
-                 kb(rows, True))
+            rows.append([
+                btn("❌ Отмена", "cancel_flow", "negative")
+            ])
+
+            send(
+                peer,
+                f"Заказ №{text}. Выбери курьера:",
+                uid,
+                kb(rows, True)
+            )
             return
 
-        if current == "choose_courier" and manager and command != "assign_courier":
-            send(peer, "Выбери курьера кнопкой выше.", uid)
-            return
+        if current == "choose_courier" and manager:
+            if command != "assign_courier":
+                send(peer, "Выбери курьера кнопкой выше.", uid)
+                return
 
         if current == "cancel_reason" and manager:
             oid = data["oid"]
@@ -595,39 +707,34 @@ def handle_message(message):
             reason = text or "Не указана"
 
             if order:
-                update_order(oid, status="Отменён", cancel_reason=reason)
-                send(peer, f"❌ Заказ №{order['order_number']} отменён.", uid)
+                update_order(
+                    oid,
+                    status="Отменён",
+                    cancel_reason=reason
+                )
+
+                send(
+                    peer,
+                    f"❌ Заказ №{order['order_number']} отменён.",
+                    uid
+                )
+
                 send(
                     order["courier_id"],
-                    f"❌ Заказ №{order['order_number']} отменён.\nПричина: {reason}",
+                    f"❌ Заказ №{order['order_number']} отменён.\n"
+                    f"Причина: {reason}",
                     order["courier_id"]
                 )
+
                 notify_managers(
-                    f"❌ Заказ №{order['order_number']} отменён. Причина: {reason}"
+                    f"❌ Заказ №{order['order_number']} отменён. "
+                    f"Причина: {reason}"
                 )
 
             clear_state(uid)
             return
 
-        if current == "payment_choice" and command not in ("pay_cash", "pay_qr"):
-            send(peer, "Выбери наличные или QR кнопкой.", uid)
-            return
-
-        if current == "payment_receipt" and command not in (
-            "skip_receipt", "confirm_paid", "not_paid"
-        ):
-            if attachment:
-                update_order(data["oid"], receipt=attachment)
-                send(peer, "📸 Чек получен.", uid)
-            else:
-                send(peer, "Пришли фотографию чека или нажми «Пропустить».", uid,
-                     kb([
-                         [btn("Пропустить", "skip_receipt")],
-                         [btn("❌ Отмена", "cancel_flow", "negative")]
-                     ], True))
-            return
-
-        if current == "mileage_start":
+        if current == "mileage_start" and courier:
             try:
                 km = float(text.replace(",", "."))
                 if km < 0:
@@ -637,18 +744,29 @@ def handle_message(message):
                 return
 
             with db_connect() as db:
-                cur = db.execute("""
+                db.execute("""
                     INSERT INTO mileage(courier_id, start_km, date)
                     VALUES (?, ?, ?)
-                """, (uid, km, datetime.now().strftime("%d.%m.%Y")))
-                mid = cur.lastrowid
+                """, (
+                    uid,
+                    km,
+                    datetime.now().strftime("%d.%m.%Y")
+                ))
 
             clear_state(uid)
-            send(peer, f"✅ Начальный пробег записан: {km} км.", uid)
-            notify_managers(f"⛽ Курьер {uid} начал смену. Одометр: {km} км.")
+
+            send(
+                peer,
+                f"✅ Начальный пробег записан: {km} км.",
+                uid
+            )
+
+            notify_managers(
+                f"⛽ Курьер {uid} начал смену. Одометр: {km} км."
+            )
             return
 
-        if current == "mileage_end":
+        if current == "mileage_end" and courier:
             try:
                 end = float(text.replace(",", "."))
                 if end < 0:
@@ -661,24 +779,10 @@ def handle_message(message):
             clear_state(uid)
             return
 
-        if current in ("qr_upload", "schedule_upload") and manager:
-            if not attachment:
-                send(peer, "Пришли фотографию или документ.", uid)
+        if current == "reassign" and manager:
+            if command != "reassign_to":
+                send(peer, "Выбери нового курьера кнопкой.", uid)
                 return
-
-            name = "qr" if current == "qr_upload" else "schedule"
-            save_setting(name, attachment)
-            save_setting(
-                name + "_date",
-                datetime.now().strftime("%d.%m.%Y %H:%M")
-            )
-            clear_state(uid)
-            send(peer, "✅ Файл сохранён.", uid)
-            return
-
-        if current == "reassign" and manager and command != "reassign_to":
-            send(peer, "Выбери нового курьера кнопкой.", uid)
-            return
 
     # ---------- MANAGER ----------
 
@@ -704,14 +808,30 @@ def handle_message(message):
 
         number = state["data"]["number"]
         oid = create_order(number, cid, uid, peer)
+
         clear_state(uid)
 
-        send(peer, f"✅ Заказ №{number} назначен курьеру {cid}.", uid)
+        send(
+            peer,
+            f"✅ Заказ №{number} назначен курьеру {cid}.",
+            uid
+        )
+
         send(
             cid,
             f"📦 Тебе назначен новый заказ №{number}!",
             cid,
-            kb([[btn("📦 Открыть заказ", "open_order", extra={"oid": oid})]], True)
+            kb([[
+                btn(
+                    "📦 Открыть заказ",
+                    "open_order",
+                    extra={"oid": oid}
+                )
+            ]], True)
+        )
+
+        notify_managers(
+            f"📦 Создан заказ №{number}.\nКурьер: {cid}."
         )
         return
 
@@ -723,35 +843,34 @@ def handle_message(message):
         send(peer, report(), uid)
         return
 
-    if command == "upload_qr" and manager:
-        set_state(uid, peer, "qr_upload")
-        send(peer, "💳 Пришли фотографию общего QR-кода.", uid)
-        return
-
-    if command == "upload_schedule" and manager:
-        set_state(uid, peer, "schedule_upload")
-        send(peer, "📅 Пришли фотографию графика смен.", uid)
-        return
-
     if command == "reassign" and manager:
         oid = int(payload.get("oid", 0))
         order = get_order(oid)
+
         if not order:
             send(peer, "Заказ не найден.", uid)
             return
 
         set_state(uid, peer, "reassign", {"oid": oid})
+
         ids = sorted(COURIER_IDS)
         rows = []
 
         for i in range(0, len(ids), 2):
             rows.append([
-                btn(f"Курьер {cid}", "reassign_to",
-                    extra={"cid": cid})
+                btn(
+                    f"Курьер {cid}",
+                    "reassign_to",
+                    "primary",
+                    {"cid": cid}
+                )
                 for cid in ids[i:i+2]
             ])
 
-        rows.append([btn("❌ Отмена", "cancel_flow", "negative")])
+        rows.append([
+            btn("❌ Отмена", "cancel_flow", "negative")
+        ])
+
         send(peer, "Выбери нового курьера:", uid, kb(rows, True))
         return
 
@@ -768,16 +887,39 @@ def handle_message(message):
             return
 
         old = get_order(oid)
-        update_order(oid, courier_id=cid, status="Назначен")
+
+        if not old:
+            clear_state(uid)
+            send(peer, "Заказ не найден.", uid)
+            return
+
+        update_order(
+            oid,
+            courier_id=cid,
+            status="Назначен",
+            paid=0,
+            payment_method=None
+        )
+
         clear_state(uid)
 
         send(peer, "✅ Заказ переназначен.", uid)
+
         send(
             old["courier_id"],
-            f"Заказ №{old['order_number']} переназначен.",
+            f"Заказ №{old['order_number']} переназначен другому курьеру.",
             old["courier_id"]
         )
-        send(cid, f"📦 Тебе назначен заказ №{old['order_number']}.", cid)
+
+        send(
+            cid,
+            f"📦 Тебе назначен заказ №{old['order_number']}.",
+            cid
+        )
+
+        notify_managers(
+            f"🔄 Заказ №{old['order_number']} переназначен курьеру {cid}."
+        )
         return
 
     if command == "cancel_order" and manager:
@@ -789,7 +931,12 @@ def handle_message(message):
             return
 
         set_state(uid, peer, "cancel_reason", {"oid": oid})
-        send(peer, f"Напиши причину отмены заказа №{order['order_number']}.", uid)
+
+        send(
+            peer,
+            f"Напиши причину отмены заказа №{order['order_number']}.",
+            uid
+        )
         return
 
     # ---------- COURIER ----------
@@ -799,12 +946,18 @@ def handle_message(message):
         return
 
     if command == "open_order":
-        show_order(peer, uid, int(payload.get("oid", 0)))
+        try:
+            oid = int(payload.get("oid", 0))
+        except (TypeError, ValueError):
+            send(peer, "Некорректный номер заказа.", uid)
+            return
+
+        show_order(peer, uid, oid)
         return
 
     if command == "drive" and courier:
         notify_managers(f"🚗 Курьер {uid}: еду.")
-        send(peer, "🚗 Статус изменён: ты едешь.", uid)
+        send(peer, "🚗 Отметка принята.", uid)
         return
 
     if command == "point" and courier:
@@ -816,142 +969,210 @@ def handle_message(message):
         oid = int(payload.get("oid", 0))
         order = get_order(oid)
 
-        if order and order["courier_id"] == uid and order["status"] == "Назначен":
-            update_order(oid, status="В пути")
-            send(peer, "🚗 Ты забрал заказ и едешь.", uid)
-            notify_managers(f"🚗 Курьер {uid} забрал заказ №{order['order_number']}.")
+        if not order or order["courier_id"] != uid:
+            send(peer, "Заказ не найден.", uid)
+            return
+
+        if order["status"] != "Назначен":
+            send(peer, "Этот заказ уже взят или изменён.", uid)
+            return
+
+        update_order(oid, status="В пути")
+
+        send(
+            peer,
+            f"🚗 Ты забрал заказ №{order['order_number']} и едешь.",
+            uid,
+            order_buttons(get_order(oid), False)
+        )
+
+        notify_managers(
+            f"🚗 Курьер {uid} забрал заказ №{order['order_number']}."
+        )
         return
 
     if command == "arrived" and courier:
         oid = int(payload.get("oid", 0))
         order = get_order(oid)
 
-        if order and order["courier_id"] == uid and order["status"] == "В пути":
-            update_order(oid, status="На точке")
-            send(peer, "🚩 Ты на точке.", uid)
-            notify_managers(f"🚩 Курьер {uid} на точке по заказу №{order['order_number']}.")
+        if not order or order["courier_id"] != uid:
+            send(peer, "Заказ не найден.", uid)
+            return
+
+        if order["status"] != "В пути":
+            send(peer, "Нельзя изменить этот статус.", uid)
+            return
+
+        update_order(oid, status="На точке")
+
+        send(
+            peer,
+            f"🚩 Ты на точке по заказу №{order['order_number']}.",
+            uid,
+            order_buttons(get_order(oid), False)
+        )
+
+        notify_managers(
+            f"🚩 Курьер {uid} на точке по заказу №{order['order_number']}."
+        )
         return
 
-    if command == "client_received" and (courier or manager):
+    if command == "client_received" and courier:
         oid = int(payload.get("oid", 0))
         order = get_order(oid)
 
-        if not order or (courier and order["courier_id"] != uid):
-            send(peer, "Нет доступа к заказу.", uid)
+        if not order or order["courier_id"] != uid:
+            send(peer, "Заказ не найден.", uid)
             return
 
-        if order["status"] == "Завершён":
-            send(peer, "Заказ уже завершён.", uid)
+        if order["status"] != "На точке":
+            send(peer, "Сначала отметь прибытие на точку.", uid)
             return
 
-        set_state(uid, peer, "payment_choice", {"oid": oid})
+        update_order(oid, status="Передан клиенту")
+
+        order = get_order(oid)
+
         send(
             peer,
-            "Выбери способ оплаты:",
+            f"📦 Заказ №{order['order_number']} передан клиенту.\n"
+            f"Теперь отметь оплату:",
             uid,
-            kb([
-                [
-                    btn("💵 Наличные", "pay_cash", "primary", {"oid": oid}),
-                    btn("💳 QR", "pay_qr", "primary", {"oid": oid})
-                ],
-                [btn("❌ Отмена", "cancel_flow", "negative")]
-            ], True)
+            order_buttons(order, False)
+        )
+
+        notify_managers(
+            f"📦 Курьер {uid} передал заказ №{order['order_number']} клиенту."
         )
         return
 
     # ---------- PAYMENT ----------
 
-    if command in ("pay_cash", "pay_qr") and (courier or manager):
+    if command in ("pay_cash", "pay_qr") and courier:
         oid = int(payload.get("oid", 0))
         order = get_order(oid)
 
-        if not order or (courier and order["courier_id"] != uid):
+        if not order or order["courier_id"] != uid:
             send(peer, "Заказ не найден.", uid)
             return
 
-        method = "Наличные" if command == "pay_cash" else "QR"
-        update_order(oid, payment_method=method, status="Ожидает оплату")
-        set_state(uid, peer, "payment_receipt", {"oid": oid})
-
-        send(
-            peer,
-            f"Способ оплаты: {method}.\nПришли фото чека или нажми «Пропустить».",
-            uid,
-            kb([
-                [btn("Пропустить", "skip_receipt")],
-                [btn("❌ Отмена", "cancel_flow", "negative")]
-            ], True)
-        )
-        return
-
-    if command == "skip_receipt":
-        if not state or state["state"] != "payment_receipt":
-            send(peer, "Нет активной оплаты.", uid)
+        if order["status"] != "Передан клиенту":
+            send(peer, "Сначала отметь, что заказ передан клиенту.", uid)
             return
 
-        oid = state["data"]["oid"]
-        clear_state(uid)
+        method = "Наличные" if command == "pay_cash" else "QR"
+
+        update_order(
+            oid,
+            payment_method=method,
+            status="Ожидает оплату"
+        )
+
+        order = get_order(oid)
+
         send(
             peer,
-            "Подтверди оплату:",
+            f"Способ оплаты: {method}.\n"
+            f"Подтверди, поступила ли оплата:",
             uid,
-            kb([
-                [btn("✅ Оплачено", "confirm_paid", "positive", {"oid": oid})],
-                [btn("❌ Не оплачено", "not_paid", "negative", {"oid": oid})]
-            ], True)
+            order_buttons(order, False)
+        )
+
+        notify_managers(
+            f"💳 Заказ №{order['order_number']}: "
+            f"выбран способ оплаты — {method}."
         )
         return
 
-    if command in ("confirm_paid", "not_paid") and (courier or manager):
+    if command == "confirm_paid" and courier:
         oid = int(payload.get("oid", 0))
         order = get_order(oid)
 
-        if not order or (courier and order["courier_id"] != uid):
-            send(peer, "Нет доступа к заказу.", uid)
+        if not order or order["courier_id"] != uid:
+            send(peer, "Заказ не найден.", uid)
             return
 
-        clear_state(uid)
+        if order["status"] != "Ожидает оплату":
+            send(peer, "Этот заказ сейчас не ожидает оплаты.", uid)
+            return
 
-        if command == "confirm_paid":
-            update_order(
-                oid,
-                paid=1,
-                status="Завершён",
-                completed_at=datetime.now().strftime("%d.%m.%Y %H:%M")
-            )
-            send(peer, f"✅ Заказ №{order['order_number']} завершён.", uid)
-            notify_managers(
-                f"✅ Заказ №{order['order_number']} оплачен.\n"
-                f"Курьер: {order['courier_id']}\n"
-                f"Способ: {order['payment_method']}"
-            )
-        else:
-            update_order(oid, paid=0, status="Ожидает оплату")
-            send(peer, "⚠️ Оплата не получена. Заказ открыт.", uid)
-            notify_managers(
-                f"⚠️ Заказ №{order['order_number']} ожидает оплату.\n"
-                f"Курьер: {order['courier_id']}"
-            )
+        update_order(
+            oid,
+            paid=1,
+            status="Завершён",
+            completed_at=datetime.now().strftime("%d.%m.%Y %H:%M")
+        )
+
+        send(
+            peer,
+            f"✅ Оплата подтверждена. Заказ №{order['order_number']} завершён.",
+            uid
+        )
+
+        notify_managers(
+            f"✅ Заказ №{order['order_number']} оплачен.\n"
+            f"Курьер: {uid}\n"
+            f"Способ оплаты: {order['payment_method']}"
+        )
+        return
+
+    if command == "not_paid" and courier:
+        oid = int(payload.get("oid", 0))
+        order = get_order(oid)
+
+        if not order or order["courier_id"] != uid:
+            send(peer, "Заказ не найден.", uid)
+            return
+
+        if order["status"] not in ("Передан клиенту", "Ожидает оплату"):
+            send(peer, "Этот заказ сейчас нельзя отметить как неоплаченный.", uid)
+            return
+
+        update_order(
+            oid,
+            paid=0,
+            status="Ожидает оплату"
+        )
+
+        send(
+            peer,
+            f"⚠️ Заказ №{order['order_number']} ожидает оплату.",
+            uid,
+            order_buttons(get_order(oid), False)
+        )
+
+        notify_managers(
+            f"⚠️ Заказ №{order['order_number']} передан клиенту, "
+            f"но оплата не получена.\nКурьер: {uid}"
+        )
         return
 
     # ---------- QR / SCHEDULE ----------
 
     if command == "show_qr" and courier:
         value = get_setting("qr")
+
         if value:
             send(peer, "💳 Общий QR-код:", uid, attachment=value)
         else:
             send(peer, "QR-код пока не загружен.", uid)
+
         return
 
     if command == "my_schedule" and courier:
         value = get_setting("schedule")
+
         if value:
             date = get_setting("schedule_date") or ""
-            send(peer, f"📅 График смен. Обновлён: {date}",
-                 uid, attachment=value)
+            send(
+                peer,
+                f"📅 График смен. Обновлён: {date}",
+                uid,
+                attachment=value
+            )
         else:
             send(peer, "График пока не загружен.", uid)
+
         return
 
     if command == "mileage" and courier:
