@@ -83,7 +83,7 @@ def make_keyboard(user_id):
 
 def send_message(peer_id, message, user_id):
     if not VK_TOKEN:
-        print("Ошибка: VK_TOKEN не задан")
+        print("ERROR: VK_TOKEN is not set")
         return
 
     try:
@@ -99,9 +99,12 @@ def send_message(peer_id, message, user_id):
             },
             timeout=15
         )
-        print("VK response:", response.text)
+
+        print("VK SEND STATUS:", response.status_code)
+        print("VK SEND RESPONSE:", response.text)
+
     except Exception as error:
-        print("Ошибка отправки:", error)
+        print("SEND ERROR:", repr(error))
 
 
 def get_command(message):
@@ -122,6 +125,7 @@ def get_command(message):
         "/id": "id",
         "мой id": "id",
         "меню": "menu",
+        "тест": "menu",
         "🚩 я на точке": "point",
         "я на точке": "point",
         "🚗 еду": "drive",
@@ -156,8 +160,10 @@ def handle_message(message):
     peer_id = message.get("peer_id")
     user_id = message.get("from_id")
 
+    print("MESSAGE RECEIVED:", message)
+
     if not peer_id or not user_id:
-        print("Не удалось определить peer_id или user_id")
+        print("ERROR: peer_id or from_id is missing")
         return
 
     command = get_command(message)
@@ -166,18 +172,17 @@ def handle_message(message):
     is_courier = user_id in COURIER_IDS
 
     print(
-        "Новое сообщение:",
-        "user_id =", user_id,
-        "command =", command,
-        "manager =", is_manager,
-        "courier =", is_courier
+        "USER:", user_id,
+        "COMMAND:", command,
+        "MANAGER:", is_manager,
+        "COURIER:", is_courier
     )
 
     if command == "id":
         answer = f"Твой VK ID: {user_id}"
 
     elif command == "menu":
-        answer = "Выбери нужный раздел в меню."
+        answer = "Привет! Бот работает. Выбери нужный раздел в меню."
 
     elif not is_manager and not is_courier:
         answer = "⛔ У тебя пока нет доступа к боту."
@@ -200,10 +205,10 @@ def handle_message(message):
         answer = "📋 Пока заказов нет."
 
     elif command == "schedule" and is_manager:
-        answer = "📅 Загрузка и распознавание графика подключим следующим этапом."
+        answer = "📅 Загрузка графика подключим следующим этапом."
 
     elif command == "update_qr" and is_manager:
-        answer = "💳 Загрузку общего QR-кода подключим следующим этапом."
+        answer = "💳 Общий QR-код пока не загружен."
 
     elif command == "reports" and is_manager:
         answer = "📊 Отчёты подключим следующим этапом."
@@ -234,21 +239,30 @@ def home():
 @app.route("/callback", methods=["POST"])
 def callback():
     data = request.get_json(silent=True) or {}
+
+    # Диагностика: скрываем секрет перед записью в лог
+    safe_data = dict(data)
+    if "secret" in safe_data:
+        safe_data["secret"] = "СКРЫТО"
+
+    print("CALLBACK DATA:", safe_data)
+
     event_type = data.get("type")
 
-    # VK confirmation: return confirmation code before secret check
     if event_type == "confirmation":
-        print("VK confirmation request received")
+        print("CONFIRMATION REQUEST")
         return VK_CONFIRMATION or "Confirmation code is missing"
 
-    # Check secret for all other events
     if data.get("secret") != VK_SECRET:
-        print("Invalid callback secret")
+        print("ERROR: INVALID CALLBACK SECRET")
         return "Invalid secret", 403
 
     if event_type == "message_new":
         message = data.get("object", {}).get("message", {})
         handle_message(message)
+
+    else:
+        print("OTHER EVENT:", event_type)
 
     return "ok"
 
