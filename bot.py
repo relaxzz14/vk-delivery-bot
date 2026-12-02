@@ -11,8 +11,19 @@ VK_TOKEN = os.getenv("VK_TOKEN")
 VK_SECRET = os.getenv("VK_SECRET")
 VK_CONFIRMATION = os.getenv("VK_CONFIRMATION")
 VK_API_VERSION = "5.199"
-
 DB_NAME = "bot.db"
+
+MANAGER_IDS = {
+    int(x.strip())
+    for x in os.getenv("MANAGER_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+
+COURIER_IDS = {
+    int(x.strip())
+    for x in os.getenv("COURIER_IDS", "").split(",")
+    if x.strip().isdigit()
+}
 
 
 def init_db():
@@ -25,25 +36,43 @@ def init_db():
         """)
 
 
-def make_keyboard():
-    buttons = [
-        [
-            {"action": {"type": "text", "label": "🚩 Я на точке",
-                        "payload": json.dumps({"command": "point"})},
-             "color": "primary"},
-            {"action": {"type": "text", "label": "🚗 Еду",
-                        "payload": json.dumps({"command": "drive"})},
-             "color": "primary"}
-        ],
-        [
-            {"action": {"type": "text", "label": "📦 Мои заказы",
-                        "payload": json.dumps({"command": "orders"})},
-             "color": "secondary"},
-            {"action": {"type": "text", "label": "✅ Завершить заказ",
-                        "payload": json.dumps({"command": "finish"})},
-             "color": "positive"}
-        ]
-    ]
+def make_button(label, command, color="secondary"):
+    return {
+        "action": {
+            "type": "text",
+            "label": label,
+            "payload": json.dumps({"command": command})
+        },
+        "color": color
+    }
+
+
+def make_keyboard(user_id):
+    buttons = []
+
+    if user_id in MANAGER_IDS:
+        buttons.extend([
+            [make_button("➕ Создать заказ", "create_order", "positive")],
+            [make_button("📋 Все заказы", "all_orders")],
+            [make_button("📅 График смен", "schedule")],
+            [make_button("💳 Обновить QR-код", "update_qr")],
+            [make_button("📊 Отчёты", "reports")]
+        ])
+
+    if user_id in COURIER_IDS:
+        buttons.extend([
+            [
+                make_button("🚩 Я на точке", "point", "primary"),
+                make_button("🚗 Еду", "drive", "primary")
+            ],
+            [make_button("📦 Мои заказы", "orders")],
+            [make_button("💳 QR-код оплаты", "show_qr")],
+            [make_button("⛽ Пробег и бензин", "mileage")],
+            [make_button("📅 Мой график", "my_schedule")],
+            [make_button("🌐 Общий график", "all_schedule")]
+        ])
+
+    buttons.append([make_button("🆔 Мой ID", "id")])
 
     return json.dumps({
         "one_time": False,
@@ -52,13 +81,13 @@ def make_keyboard():
     }, ensure_ascii=False)
 
 
-def send_message(peer_id, message):
+def send_message(peer_id, message, user_id):
     if not VK_TOKEN:
         print("Ошибка: VK_TOKEN не задан")
         return
 
     try:
-        requests.post(
+        response = requests.post(
             "https://api.vk.com/method/messages.send",
             data={
                 "access_token": VK_TOKEN,
@@ -66,12 +95,13 @@ def send_message(peer_id, message):
                 "peer_id": peer_id,
                 "random_id": 0,
                 "message": message,
-                "keyboard": make_keyboard()
+                "keyboard": make_keyboard(user_id)
             },
             timeout=15
         )
+        print("VK response:", response.text)
     except Exception as error:
-        print("Ошибка отправки сообщения:", error)
+        print("Ошибка отправки:", error)
 
 
 def get_command(message):
@@ -83,25 +113,27 @@ def get_command(message):
         except Exception:
             payload = {}
 
-    if isinstance(payload, dict):
-        command = payload.get("command")
-        if command:
-            return command
+    if isinstance(payload, dict) and payload.get("command"):
+        return payload["command"]
 
     text = (message.get("text") or "").strip().lower()
 
     commands = {
         "/id": "id",
         "мой id": "id",
-        "мой айди": "id",
+        "меню": "menu",
         "🚩 я на точке": "point",
-        "я на точке": "point",
         "🚗 еду": "drive",
-        "еду": "drive",
         "📦 мои заказы": "orders",
-        "мои заказы": "orders",
-        "✅ завершить заказ": "finish",
-        "завершить заказ": "finish"
+        "➕ создать заказ": "create_order",
+        "📋 все заказы": "all_orders",
+        "📅 график смен": "schedule",
+        "💳 обновить qr-код": "update_qr",
+        "📊 отчёты": "reports",
+        "💳 qr-код оплаты": "show_qr",
+        "⛽ пробег и бензин": "mileage",
+        "📅 мой график": "my_schedule",
+        "🌐 общий график": "all_schedule"
     }
 
     return commands.get(text)
@@ -117,16 +149,6 @@ def set_status(user_id, status):
         """, (user_id, status))
 
 
-def get_status(user_id):
-    with sqlite3.connect(DB_NAME) as db:
-        result = db.execute(
-            "SELECT status FROM couriers WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-    return result[0] if result else "Свободен"
-
-
 def handle_message(message):
     peer_id = message.get("peer_id")
     user_id = message.get("from_id")
@@ -136,28 +158,60 @@ def handle_message(message):
 
     command = get_command(message)
 
+    is_manager = user_id in MANAGER_IDS
+    is_courier = user_id in COURIER_IDS
+
     if command == "id":
         answer = f"Твой VK ID: {user_id}"
 
-    elif command == "point":
+    elif command == "menu":
+        answer = "Выбери нужный раздел в меню."
+
+    elif not is_manager and not is_courier:
+        answer = "⛔ У тебя пока нет доступа к боту. Обратись к администратору."
+
+    elif command == "point" and is_courier:
         set_status(user_id, "На точке")
         answer = "🚩 Отметка принята! Ты на точке."
 
-    elif command == "drive":
+    elif command == "drive" and is_courier:
         set_status(user_id, "Еду")
         answer = "🚗 Статус изменён: ты едешь."
 
-    elif command == "orders":
+    elif command == "orders" and is_courier:
         answer = "📦 Твои заказы пока не назначены."
 
-    elif command == "finish":
-        set_status(user_id, "Свободен")
-        answer = "✅ Заказ отмечен как завершённый. Ты свободен."
+    elif command == "create_order" and is_manager:
+        answer = "➕ Создание заказов подключим следующим этапом."
+
+    elif command == "all_orders" and is_manager:
+        answer = "📋 Пока заказов нет."
+
+    elif command == "schedule" and is_manager:
+        answer = "📅 Загрузка и распознавание графика подключим следующим этапом."
+
+    elif command == "update_qr" and is_manager:
+        answer = "💳 Загрузку общего QR-кода подключим следующим этапом."
+
+    elif command == "reports" and is_manager:
+        answer = "📊 Отчёты по пробегу подключим следующим этапом."
+
+    elif command == "show_qr" and is_courier:
+        answer = "💳 Общий QR-код пока не загружен."
+
+    elif command == "mileage" and is_courier:
+        answer = "⛽ Учёт пробега подключим следующим этапом."
+
+    elif command == "my_schedule" and is_courier:
+        answer = "📅 Твой график пока не загружен."
+
+    elif command == "all_schedule" and is_courier:
+        answer = "🌐 Общий график пока не опубликован."
 
     else:
-        answer = "Не совсем понял команду. Нажми одну из кнопок ниже."
+        answer = "Выбери доступный раздел в меню."
 
-    send_message(peer_id, answer)
+    send_message(peer_id, answer, user_id)
 
 
 @app.route("/", methods=["GET"])
@@ -188,4 +242,3 @@ init_db()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
-
